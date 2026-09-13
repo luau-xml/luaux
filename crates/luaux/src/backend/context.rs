@@ -169,6 +169,18 @@ impl<'a> EmitContext<'a> {
         self.resolver.merge()
     }
 
+    /// Whether a property whose expression contains a function call is
+    /// wrapped in `function() ... end` — `[factory] wrap_calls`.
+    pub fn wrap_calls(&self) -> bool {
+        self.resolver.wrap_calls()
+    }
+
+    /// The same wrapping, applied to a `{...}` expression child rather than a
+    /// property — `[factory] wrap_calls_in_children`.
+    pub fn wrap_calls_in_children(&self) -> bool {
+        self.resolver.wrap_calls_in_children()
+    }
+
     pub fn used_create(&self) {
         self.create.set(true);
     }
