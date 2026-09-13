@@ -79,6 +79,8 @@ struct RawFactory {
     fragment: Option<String>,
     interpolate: Option<String>,
     merge: Option<String>,
+    wrap_calls: Option<bool>,
+    wrap_calls_in_children: Option<bool>,
 }
 
 impl RawFactory {
@@ -96,6 +98,8 @@ impl RawFactory {
             || self.fragment.is_some()
             || self.interpolate.is_some()
             || self.merge.is_some()
+            || self.wrap_calls.is_some()
+            || self.wrap_calls_in_children.is_some()
     }
 }
 
@@ -323,6 +327,40 @@ pub struct Config {
     /// That is defensible and not obviously right, so there is somewhere to say
     /// otherwise (factory-plan.md §3.5).
     pub merge: Option<String>,
+    /// `[factory] wrap_calls` — wrap a property whose expression contains a
+    /// function call in `function() ... end`.
+    ///
+    /// Off by default. A table-shaped library treats a function in a source
+    /// position as live and a plain value as dead the moment it is captured,
+    /// so `prop={count()}` calling `count()` once and handing over the result
+    /// is exactly the footgun this exists to remove — set it and the same
+    /// property emits `prop = function() return count() end` instead.
+    ///
+    /// Never applied to a spread, and never to a property already written as
+    /// a function, so an author's own wrapping is always left alone. Never
+    /// applied to a recognized event on an intrinsic either, since Roblox
+    /// calls an event's value itself and a thunk around it would swallow the
+    /// call instead of forwarding it — but a component's props are arbitrary,
+    /// so a call-shaped value passed to a component prop that happens to want
+    /// a plain callback is wrapped the same as any other (README).
+    pub wrap_calls: bool,
+    /// `[factory] wrap_calls_in_children` — the same wrapping as `wrap_calls`,
+    /// applied to a `{...}` expression *child* rather than a property.
+    ///
+    /// A child stays live the same way a property does: Vide's numeric child
+    /// slots track a function and never revisit a plain value. This is its
+    /// own key rather than folded into `wrap_calls`, because a child that
+    /// already carries adjacent text is not this — `<TextLabel>count:
+    /// {count()}</TextLabel>` interpolates through `compute`/`interpolate`
+    /// and is already reactive there, while `<TextLabel>{"count: " ..
+    /// count()}</TextLabel>` is a single expression child, which folds into
+    /// the `Text` *property* and is `wrap_calls`'s to wrap instead — this key
+    /// only ever reaches an expression left as an ordinary child (README).
+    ///
+    /// Off by default, and rejected under `backend = "element"` for the same
+    /// reason as `wrap_calls`: React reads its children once per render, and
+    /// there is nothing here for a thunk to defer.
+    pub wrap_calls_in_children: bool,
 }
 
 /// Which constructor arrangement a backend emits (backend-plan.md §2).
@@ -333,12 +371,17 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendKind {
     /// `F(class)(props)` — one curried constructor, children in the props
-    /// table. Vide and Fusion.
+    /// table. A component is called directly, not through the factory.
+    /// Vide and Fusion.
     #[default]
     Table,
     /// `F(class, props, children)` — children in a third positional argument.
     /// React.
     Element,
+    /// `F(class)(props)` — the same curried constructor as `Table`, but a
+    /// component curries through the factory too (`F(Component)(props)`)
+    /// instead of being called directly (ADR-0004).
+    Curried,
 }
 
 impl BackendKind {
@@ -346,6 +389,7 @@ impl BackendKind {
         match text {
             "table" => Some(Self::Table),
             "element" => Some(Self::Element),
+            "curried" => Some(Self::Curried),
             _ => None,
         }
     }
@@ -484,7 +528,7 @@ impl Default for Build {
 const fn arrangement_defaults(backend: BackendKind) -> (Interpolate, LintLevel) {
     match backend {
         BackendKind::Element => (Interpolate::Plain, LintLevel::Off),
-        BackendKind::Table => (Interpolate::Wrap, LintLevel::Warn),
+        BackendKind::Table | BackendKind::Curried => (Interpolate::Wrap, LintLevel::Warn),
     }
 }
 
@@ -521,6 +565,8 @@ impl Default for Config {
             fragment: Some("React.Fragment".to_string()),
             interpolate: arrangement_defaults(BackendKind::Element).0,
             merge: None,
+            wrap_calls: false,
+            wrap_calls_in_children: false,
         }
     }
 }
@@ -649,7 +695,7 @@ impl Config {
         // compiles and is wrong.
         if configured && raw.factory.backend.is_none() {
             return Err(ConfigError {
-                message: "luaux.toml: [factory] needs a backend: \"table\" for Vide, Fluid or Fusion, \"element\" for React"
+                message: "luaux.toml: [factory] needs a backend: \"table\" for Vide, Fluid or Fusion, \"element\" for React, \"curried\" for a library where components curry too"
                     .to_string(),
             });
         }
@@ -657,7 +703,7 @@ impl Config {
         if let Some(backend) = &raw.factory.backend {
             config.backend = BackendKind::parse(backend.trim()).ok_or_else(|| ConfigError {
                 message: format!(
-                    "luaux.toml: [factory] backend = \"{backend}\" is not one of table, element"
+                    "luaux.toml: [factory] backend = \"{backend}\" is not one of table, element, curried"
                 ),
             })?;
         }
@@ -692,6 +738,14 @@ impl Config {
             let merge = factory_value("merge", &merge)?;
             validate_factory("merge", merge, &format!("local _ = {merge}({{}}, {{}})"))?;
             config.merge = Some(merge.to_string());
+        }
+
+        if let Some(wrap_calls) = raw.factory.wrap_calls {
+            config.wrap_calls = wrap_calls;
+        }
+
+        if let Some(wrap_calls_in_children) = raw.factory.wrap_calls_in_children {
+            config.wrap_calls_in_children = wrap_calls_in_children;
         }
 
         if let Some(fragment) = raw.factory.fragment {
@@ -800,13 +854,39 @@ impl Config {
                         .to_string(),
                 });
             }
+
+            // A thunk defers evaluation for a library that re-reads a source
+            // over time. React reads a prop (and a child) once per render, so
+            // there is nothing here for a thunk to defer — it would just be
+            // called once, one level further down, for the same result.
+            if config.wrap_calls {
+                return Err(ConfigError {
+                    message: "luaux.toml: [factory] wrap_calls has nothing to defer under \
+                              backend = \"element\"; React reads each prop once per render"
+                        .to_string(),
+                });
+            }
+
+            if config.wrap_calls_in_children {
+                return Err(ConfigError {
+                    message: "luaux.toml: [factory] wrap_calls_in_children has nothing to \
+                              defer under backend = \"element\"; React reads each child once \
+                              per render"
+                        .to_string(),
+                });
+            }
         }
 
         // A fragment is a plain table under this arrangement, and the key is
         // never read — so a project that set it would get a fragment built the
         // way it always was, from a config naming something else. Rejected for
         // the same reason `children` is rejected the other way round.
-        if config.backend == BackendKind::Table && config.fragment.is_some() {
+        //
+        // `Curried` shares this rule with `Table`: it changes what a component
+        // curries through, not what a fragment is.
+        if matches!(config.backend, BackendKind::Table | BackendKind::Curried)
+            && config.fragment.is_some()
+        {
             return Err(ConfigError {
                 message: "luaux.toml: [factory] fragment is only read by the element backend; a fragment is a plain table under this one".to_string(),
             });
@@ -1742,6 +1822,70 @@ mod tests {
             );
         }
 
+        #[test]
+        fn wrap_calls_round_trips_under_table_and_curried() {
+            assert!(parse("[factory]\nbackend = \"table\"\nwrap_calls = true\n").wrap_calls);
+            assert!(parse("[factory]\nbackend = \"curried\"\nwrap_calls = true\n").wrap_calls);
+        }
+
+        #[test]
+        fn wrap_calls_defaults_to_off() {
+            assert!(!parse("[factory]\nbackend = \"table\"\n").wrap_calls);
+        }
+
+        /// React reads each prop once per render, so a thunk here would just be
+        /// called once, one level further down, for the same result.
+        #[test]
+        fn wrap_calls_is_rejected_under_the_element_backend() {
+            let error = parse_err(
+                "[factory]\nbackend = \"element\"\ncreate = \"React.createElement\"\n\
+                 fragment = \"React.Fragment\"\nwrap_calls = true\n",
+            );
+            assert!(error.contains("wrap_calls"), "{error}");
+        }
+
+        #[test]
+        fn wrap_calls_in_children_round_trips_under_table_and_curried() {
+            assert!(
+                parse("[factory]\nbackend = \"table\"\nwrap_calls_in_children = true\n")
+                    .wrap_calls_in_children
+            );
+            assert!(
+                parse("[factory]\nbackend = \"curried\"\nwrap_calls_in_children = true\n")
+                    .wrap_calls_in_children
+            );
+        }
+
+        #[test]
+        fn wrap_calls_in_children_defaults_to_off() {
+            assert!(!parse("[factory]\nbackend = \"table\"\n").wrap_calls_in_children);
+        }
+
+        /// React reads each child once per render, exactly as it does a prop.
+        #[test]
+        fn wrap_calls_in_children_is_rejected_under_the_element_backend() {
+            let error = parse_err(
+                "[factory]\nbackend = \"element\"\ncreate = \"React.createElement\"\n\
+                 fragment = \"React.Fragment\"\nwrap_calls_in_children = true\n",
+            );
+            assert!(error.contains("wrap_calls_in_children"), "{error}");
+        }
+
+        /// The two keys are independent: `wrap_calls` reaches a property (and
+        /// a single expression folded into `Text`), `wrap_calls_in_children`
+        /// reaches an ordinary child, and setting one is not setting the
+        /// other.
+        #[test]
+        fn wrap_calls_and_wrap_calls_in_children_are_independent() {
+            let config = parse("[factory]\nbackend = \"table\"\nwrap_calls = true\n");
+            assert!(config.wrap_calls);
+            assert!(!config.wrap_calls_in_children);
+
+            let config = parse("[factory]\nbackend = \"table\"\nwrap_calls_in_children = true\n");
+            assert!(!config.wrap_calls);
+            assert!(config.wrap_calls_in_children);
+        }
+
         /// Inert without `compute`, and *reported* rather than silently kept.
         /// A value nothing reads is a question about the config, and
         /// `parse_reporting` is the channel built for exactly that.
@@ -1909,12 +2053,39 @@ mod tests {
                 BackendKind::Table
             );
             assert_eq!(parse(REACT).backend, BackendKind::Element);
+            assert_eq!(
+                parse("[factory]\nbackend = \"curried\"\n").backend,
+                BackendKind::Curried
+            );
         }
 
         #[test]
-        fn an_unknown_backend_lists_the_two() {
+        fn an_unknown_backend_lists_all_three() {
             let error = parse_err("[factory]\nbackend = \"react\"\n");
-            assert!(error.contains("table, element"), "{error}");
+            assert!(error.contains("table, element, curried"), "{error}");
+        }
+
+        /// `Curried` shares every default and cross-key rule with `Table` — the
+        /// two arrangements differ only in whether a component curries through
+        /// the factory, which `emit` alone decides.
+        #[test]
+        fn the_curried_backend_follows_the_table_backends_rules() {
+            let curried = parse("[factory]\nbackend = \"curried\"\n");
+            let table = parse("[factory]\nbackend = \"table\"\n");
+            assert_eq!(curried.interpolate, table.interpolate);
+            assert_eq!(
+                curried.static_conditional_child,
+                table.static_conditional_child
+            );
+
+            let error =
+                parse_err("[factory]\nbackend = \"curried\"\nfragment = \"Fusion.Fragment\"\n");
+            assert!(
+                error.contains("only read by the element backend"),
+                "{error}"
+            );
+
+            parse("[factory]\nbackend = \"curried\"\nchildren = \"Children\"\n");
         }
 
         #[test]

@@ -15,7 +15,7 @@
 //! or child was written on, and the whole emission spans exactly the lines the
 //! LuauX did (PLAN.md §5.5).
 
-use super::common::{child_entries, emit_table, plan_text, Entry, Props, TextPlan};
+use super::common::{callee, child_entries, emit_table, plan_text, Entry, Props, TextPlan};
 use super::writer::Writer;
 use super::{Backend, EmitContext, EmitError};
 use crate::markup::*;
@@ -48,7 +48,7 @@ fn emit_node(
         Node::Fragment(fragment) => {
             // A fragment is a plain table; Vide recurses tables in numeric
             // position, so it needs no runtime representation of its own.
-            let entries = child_entries(&fragment.children, false);
+            let entries = child_entries(&fragment.children, false, context);
             emit_table(
                 &entries,
                 Some(fragment.span.end.saturating_sub(1)),
@@ -87,16 +87,17 @@ fn emit_element(
         false => TextPlan::default(),
     };
 
+    let callee_text = callee(element, intrinsic.as_deref(), resolved)?;
     match &intrinsic {
         Some(class) => {
             context.used_create();
             writer.push(&format!("{}(\"{class}\")(", context.create()));
         }
-        None => writer.push(&format!("{}(", element.name.as_written())),
+        None => writer.push(&format!("{}(", callee_text)),
     }
 
     let mut props = Props::build(element, &plan, intrinsic.as_deref(), resolved, context);
-    let children = child_entries(&element.children, plan.consumed_expressions);
+    let children = child_entries(&element.children, plan.text_folded, context);
 
     match context.children() {
         // Children are the array part of the props table — Vide's convention.
